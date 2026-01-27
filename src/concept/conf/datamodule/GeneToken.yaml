@@ -4,6 +4,14 @@ normalization: log1p
 gene_sampling_strategy: top-nonzero
 model_speed_sanity_check: False
 precomp_embs_key: null
+# Column name in var to use for gene identifiers (e.g., 'gene_id' for Ensembl IDs, 'feature_name' for gene symbols)
+var_column: gene_id
+# Limit the number of datasets to use (null = use all available datasets)
+# Note: max_datasets is applied AFTER finding the intersection of split config and actual files
+# So if split config has 245 files but only 237 exist, max_datasets.train=10 will select first 10 from those 237
+max_datasets:
+  train: 40  # Set to a number (e.g., 10) to limit training datasets, or null to use all available
+  val: null    # Set to a number (e.g., 5) to limit validation datasets, or null to use all available
 dataset:
   train:
     max_tokens: 1000

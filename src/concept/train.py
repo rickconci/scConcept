@@ -9,7 +9,7 @@ from lightning.pytorch.utilities import rank_zero_only
 
 from lamin_dataloader import GeneIdTokenizer
 from concept.data import AnnDataModule
-from concept import ContrastiveModel
+from concept import ContrastiveModel, ContrastiveMLPModel
 import wandb
 from lightning.pytorch.strategies import DDPStrategy
 from hydra import compose, initialize
@@ -30,10 +30,45 @@ def train(cfg: DictConfig):
     gene_mapping = pd.read_pickle(cfg.PATH.gene_mapping_path).to_dict()
     
     split = {}
+    # Get max_datasets limit from config (if available)
+    max_datasets = getattr(cfg.datamodule, 'max_datasets', {})
+    
     for key, filenames in cfg.PATH.SPLIT.items():
         if filenames is not None:
-            split[key] = [os.path.join(cfg.PATH.ADATA_PATH, file) for file in filenames]
-    
+            # Step 1: Find intersection - files in split config that actually exist
+            existing_files = []
+            missing_files = []
+            
+            for file in filenames:
+                if not (file and file.strip()):
+                    continue
+                full_path = os.path.join(cfg.PATH.ADATA_PATH, file)
+                if os.path.exists(full_path):
+                    existing_files.append(full_path)
+                else:
+                    missing_files.append(file)
+            
+            # Report intersection
+            print(f"\n[{key.upper()}] Split config: {len(filenames)} files → Found: {len(existing_files)}, Missing: {len(missing_files)}")
+            if missing_files and len(missing_files) <= 5:
+                print(f"  Missing: {missing_files}")
+            
+            # Step 2: Apply max_datasets limit to the intersection (if set)
+            # max_datasets is always relative to the intersection (existing files), not the original config
+            # Always selects the first N files from the intersection
+            max_count = max_datasets.get(key, None) if isinstance(max_datasets, dict) else None
+            
+            if max_count is not None and len(existing_files) > max_count:
+                file_paths = existing_files[:max_count]
+                print(f"  → Selected first {max_count} from {len(existing_files)} available")
+            else:
+                file_paths = existing_files
+                if max_count is not None and len(existing_files) < max_count:
+                    print(f"  → Warning: Only {len(existing_files)} available, but max_datasets.{key}={max_count}")
+            
+            split[key] = file_paths if file_paths else None
+            print(f"  → Final count: {len(file_paths) if file_paths else 0} datasets")
+
     datamodule_args = {    
         'split': split,
         'panels_path': cfg.PATH.PANELS_PATH,
@@ -42,6 +77,7 @@ def train(cfg: DictConfig):
         'normalization': cfg.datamodule.normalization,
         'gene_sampling_strategy': cfg.datamodule.gene_sampling_strategy,
         'model_speed_sanity_check': cfg.datamodule.model_speed_sanity_check,
+        'var_column': getattr(cfg.datamodule, 'var_column', None),
         # make sure to pass a copy to avoid being modified before uploading to wandb:
         'dataset_kwargs': {**OmegaConf.to_container(cfg.datamodule.dataset, resolve=True, throw_on_missing=True)}, 
         'dataloader_kwargs': {**OmegaConf.to_container(cfg.datamodule.dataloader, resolve=True, throw_on_missing=True)},
@@ -95,7 +131,19 @@ def train(cfg: DictConfig):
         'val_loader_names': val_loader_names, 
         'precomp_embs_key': cfg.datamodule.precomp_embs_key,
     }
-    model = ContrastiveModel(**model_args)
+    
+    # Select model based on config name
+    model_name = cfg.model.get('name', 'ContrastiveModel')
+    if model_name == 'ContrastiveMLPModel':
+        # Add MLP-specific args if present
+        mlp_args = {}
+        if 'gene_ordering' in cfg.model:
+            mlp_args['gene_ordering'] = cfg.model.gene_ordering
+        if 'gene_order_seed' in cfg.model:
+            mlp_args['gene_order_seed'] = cfg.model.gene_order_seed
+        model = ContrastiveMLPModel(**model_args, **mlp_args)
+    else:
+        model = ContrastiveModel(**model_args)
 
     if not cfg.initialize.resume and cfg.model.training.validate_before_training:
         trainer.validate(model=model, 
@@ -104,7 +152,16 @@ def train(cfg: DictConfig):
     
     if cfg.initialize.resume:
         ckpt_path = os.path.join(cfg.PATH.CHECKPOINT_ROOT, cfg.initialize.run_id, cfg.initialize.checkpoint)
-        model = ContrastiveModel.load_from_checkpoint(ckpt_path, **model_args, strict=False)
+        # Select model class based on config
+        if model_name == 'ContrastiveMLPModel':
+            mlp_args = {}
+            if 'gene_ordering' in cfg.model:
+                mlp_args['gene_ordering'] = cfg.model.gene_ordering
+            if 'gene_order_seed' in cfg.model:
+                mlp_args['gene_order_seed'] = cfg.model.gene_order_seed
+            model = ContrastiveMLPModel.load_from_checkpoint(ckpt_path, **model_args, **mlp_args, strict=False)
+        else:
+            model = ContrastiveModel.load_from_checkpoint(ckpt_path, **model_args, strict=False)
     
     trainer.fit(model=model, 
                 datamodule = datamodule)

@@ -1,12 +1,10 @@
 import os
 import shutil
 import torch
-import lightning as L
 from omegaconf import OmegaConf, DictConfig
 from lamin_dataloader import GeneIdTokenizer
 from lamin_dataloader import TokenizedDataset, BaseCollate
 from lamin_dataloader import InMemoryCollection
-from .model import ContrastiveModel
 from .data import AnnDataModule
 from huggingface_hub import hf_hub_download, HfApi
 from tqdm import tqdm
@@ -165,6 +163,9 @@ class scConcept:
         # Create tokenizer
         self.tokenizer = GeneIdTokenizer(gene_mapping)
         
+        # Lazy import to avoid slow lightning import at module level
+        from .model import ContrastiveModel
+        
         # Load model
         model_args = {
             'config': self.cfg.model,
@@ -217,7 +218,7 @@ class scConcept:
         return cfg
    
     def extract_embeddings(self, adata: ad.AnnData, gene_id_column: str = None, batch_size: int = 32, max_tokens: int = None, 
-                          gene_sampling_strategy: str = None):
+                          gene_sampling_strategy: str = None, skip_log1p: bool = False):
         """
         Extract embeddings from AnnData using the loaded model.
         
@@ -227,6 +228,7 @@ class scConcept:
             batch_size: Batch size for dataloader (default: 32)
             max_tokens: Maximum number of tokens per cell (if None, uses config default)
             gene_sampling_strategy: Gene sampling strategy ('top-nonzero', etc.) (if None, uses config default)
+            skip_log1p: If True, skip log1p transformation in normalize() (data already log-transformed)
             
         Returns:
             dict: Dictionary containing 'cls_cell_emb', 'mean_cell_emb', and optionally 'context_sizes'
@@ -236,12 +238,17 @@ class scConcept:
         
         self.model.eval()
         
+        # Set flag to skip log1p if data is already log-transformed
+        self.model.skip_log1p = skip_log1p
+        if skip_log1p:
+            print(f"[scConcept extract_embeddings] Data already log-transformed - will SKIP log1p in normalize()")
+        
         # Determine parameters with defaults from config
         max_tokens = max_tokens if max_tokens is not None else self.cfg.datamodule.dataset.train.max_tokens
         gene_sampling_strategy = gene_sampling_strategy if gene_sampling_strategy is not None else self.cfg.datamodule.gene_sampling_strategy
 
         print(f"Extracting embeddings from AnnData with shape {adata.shape}")
-        print(f"Parameters: max_tokens={max_tokens}, batch_size={batch_size}, gene_sampling_strategy={gene_sampling_strategy}")
+        print(f"Parameters: max_tokens={max_tokens}, batch_size={batch_size}, gene_sampling_strategy={gene_sampling_strategy}, skip_log1p={skip_log1p}")
         
         # Create In memory TokenizedDataset
         collection = InMemoryCollection([adata], var_column=gene_id_column)
@@ -325,6 +332,9 @@ class scConcept:
         if self.cfg is None:
             raise ValueError("Configuration not loaded. Set self.cfg or call load_config_and_model() first.")
         
+        # Lazy import of lightning to avoid slow import at module level
+        import lightning as L
+        
         print("Starting training...")
         
         adaptaion = self.model is not None
@@ -407,6 +417,9 @@ class scConcept:
                 self.model.val_loader_names = []
             self.model.train()
         else:
+            # Lazy import to avoid slow lightning import at module level
+            from .model import ContrastiveModel
+            
             model_args = {
                 'config': self.cfg.model,
                 'pad_token_id': gene_mapping['<pad>'],
