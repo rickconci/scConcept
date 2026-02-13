@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import lightning as L
 import pandas as pd
@@ -9,10 +10,19 @@ from lightning.pytorch.utilities import rank_zero_only
 
 from lamin_dataloader import GeneIdTokenizer
 from concept.data import AnnDataModule
-from concept import ContrastiveModel, ContrastiveMLPModel
+from concept import ContrastiveModel
 import wandb
 from lightning.pytorch.strategies import DDPStrategy
 from hydra import compose, initialize
+
+
+def _sanitize_run_dir_name(name: str, max_length: int = 80) -> str:
+    """Sanitize a string for use as a filesystem directory name (no slashes, minimal punctuation)."""
+    if not name or not name.strip():
+        return "run"
+    s = re.sub(r"[^\w\-.]", "_", name.strip())
+    s = re.sub(r"_+", "_", s).strip("_")
+    return s[:max_length] if s else "run"
 
 
 def train(cfg: DictConfig):
@@ -42,7 +52,11 @@ def train(cfg: DictConfig):
             for file in filenames:
                 if not (file and file.strip()):
                     continue
-                full_path = os.path.join(cfg.PATH.ADATA_PATH, file)
+                # Handle both absolute and relative paths
+                if os.path.isabs(file):
+                    full_path = file
+                else:
+                    full_path = os.path.join(cfg.PATH.ADATA_PATH, file)
                 if os.path.exists(full_path):
                     existing_files.append(full_path)
                 else:
@@ -88,10 +102,28 @@ def train(cfg: DictConfig):
 
     if cfg.wandb.enabled:
         logger = WandbLogger(name=cfg.wandb.run_name, entity=cfg.wandb.entity, project=cfg.wandb.project, save_dir=cfg.PATH.PROJECT_PATH, log_model=False)
-    
+
     CHECKPOINT_PATH = "dummy"
     if rank_zero_only.rank == 0:
-        CHECKPOINT_PATH = os.path.join(cfg.PATH.CHECKPOINT_ROOT, logger.experiment.id if cfg.wandb.enabled else 'dummy')
+        run_name = cfg.wandb.get("run_name", "run") if cfg.wandb.enabled else "run"
+        run_id = logger.experiment.id if cfg.wandb.enabled else "local"
+        # Clear directory name: sanitized_run_name + run_id for uniqueness
+        run_dir_name = f"{_sanitize_run_dir_name(run_name)}_{run_id}"
+        CHECKPOINT_PATH = os.path.join(cfg.PATH.CHECKPOINT_ROOT, run_dir_name)
+        os.makedirs(CHECKPOINT_PATH, exist_ok=True)
+        # Copy split name to top-level so launch_ab_eval can use datamodule_model_split naming
+        split_name = getattr(getattr(cfg, "split", None), "name", None)
+        if split_name:
+            OmegaConf.update(cfg, "split_config_name", split_name, force_add=True)
+        # Save full run config in the same directory as checkpoints
+        config_path = os.path.join(CHECKPOINT_PATH, "config.yaml")
+        with open(config_path, "w") as f:
+            OmegaConf.save(config=cfg, f=f)
+        # Write checkpoint path for scripts (e.g. train.sh) that launch post-training eval
+        last_run_file = os.path.join(cfg.PATH.CHECKPOINT_ROOT, ".last_run_checkpoint_dir")
+        with open(last_run_file, "w") as f:
+            f.write(CHECKPOINT_PATH)
+        print(f"Checkpoints and config will be saved to: {CHECKPOINT_PATH}")
         if cfg.wandb.enabled:
             logger.experiment.config.update(OmegaConf.to_container(cfg, resolve=True, throw_on_missing=True))
 
@@ -132,18 +164,8 @@ def train(cfg: DictConfig):
         'precomp_embs_key': cfg.datamodule.precomp_embs_key,
     }
     
-    # Select model based on config name
-    model_name = cfg.model.get('name', 'ContrastiveModel')
-    if model_name == 'ContrastiveMLPModel':
-        # Add MLP-specific args if present
-        mlp_args = {}
-        if 'gene_ordering' in cfg.model:
-            mlp_args['gene_ordering'] = cfg.model.gene_ordering
-        if 'gene_order_seed' in cfg.model:
-            mlp_args['gene_order_seed'] = cfg.model.gene_order_seed
-        model = ContrastiveMLPModel(**model_args, **mlp_args)
-    else:
-        model = ContrastiveModel(**model_args)
+    # Single model class — encoder_type in config selects the architecture
+    model = ContrastiveModel(**model_args)
 
     if not cfg.initialize.resume and cfg.model.training.validate_before_training:
         trainer.validate(model=model, 
@@ -151,17 +173,15 @@ def train(cfg: DictConfig):
                         )
     
     if cfg.initialize.resume:
-        ckpt_path = os.path.join(cfg.PATH.CHECKPOINT_ROOT, cfg.initialize.run_id, cfg.initialize.checkpoint)
-        # Select model class based on config
-        if model_name == 'ContrastiveMLPModel':
-            mlp_args = {}
-            if 'gene_ordering' in cfg.model:
-                mlp_args['gene_ordering'] = cfg.model.gene_ordering
-            if 'gene_order_seed' in cfg.model:
-                mlp_args['gene_order_seed'] = cfg.model.gene_order_seed
-            model = ContrastiveMLPModel.load_from_checkpoint(ckpt_path, **model_args, **mlp_args, strict=False)
-        else:
-            model = ContrastiveModel.load_from_checkpoint(ckpt_path, **model_args, strict=False)
+        # Resolve run dir: may be exactly run_id or run_name_runid (new layout)
+        run_dir = os.path.join(cfg.PATH.CHECKPOINT_ROOT, cfg.initialize.run_id)
+        if not os.path.isdir(run_dir):
+            for name in os.listdir(cfg.PATH.CHECKPOINT_ROOT or "."):
+                if name == cfg.initialize.run_id or name.endswith("_" + cfg.initialize.run_id):
+                    run_dir = os.path.join(cfg.PATH.CHECKPOINT_ROOT, name)
+                    break
+        ckpt_path = os.path.join(run_dir, cfg.initialize.checkpoint)
+        model = ContrastiveModel.load_from_checkpoint(ckpt_path, **model_args, strict=False)
     
     trainer.fit(model=model, 
                 datamodule = datamodule)

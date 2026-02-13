@@ -1,22 +1,24 @@
 import os
-from typing import Dict, List, Union, Optional
-
+from typing import Dict, List, Union
+from pathlib import Path
 
 import lightning as L
 import torch
 import torch.distributed as dist
 from torch.utils.data import DataLoader, RandomSampler
 from lamin_dataloader import (
-    TokenizedDataset, 
-    Tokenizer, 
+    TokenizedDataset,
+    Tokenizer,
     InMemoryCollection,
     expand_paths,
 )
 from .collate import Collate
+from .gene_id_utils import load_paths_and_ensure_ensembl
 from .samplers import WithinGroupSampler
 from lightning.fabric.utilities.distributed import DistributedSamplerWrapper
 import multiprocessing
 from anndata import AnnData
+
 
 class AnnDataModule(L.LightningDataModule):
     def __init__(
@@ -45,11 +47,11 @@ class AnnDataModule(L.LightningDataModule):
 
         # Expand paths (similar to scimilarity's approach) - supports glob patterns
         if 'train' in split and split['train'] is not None:
-            split['train'] = self._expand_paths(split['train'])
+            split['train'] = expand_paths(split['train'])
         if 'val' in split and split['val'] is not None:
-            split['val'] = self._expand_paths(split['val'])
+            split['val'] = expand_paths(split['val'])
         if 'test' in split and split['test'] is not None:
-            split['test'] = self._expand_paths(split['test'])
+            split['test'] = expand_paths(split['test'])
 
         dataset_kwargs_shared = {'obs_keys': columns, 
                                  'obsm_key': precomp_embs_key,
@@ -62,36 +64,45 @@ class AnnDataModule(L.LightningDataModule):
             within_group_sampling = dataloader_kwargs['train']['within_group_sampling']
             keys_to_cache = [within_group_sampling] if within_group_sampling else []
             self.train_collate_fn = self._get_collate_fn(dataset_kwargs['train'], split_input=True)
-            
+            enrich = dataset_kwargs['train'].pop('enrich_ensembl_if_symbols', False)
+            train_var_column = self.var_column
+
             if isinstance(split['train'][0], AnnData):
                 assert within_group_sampling == 'dataset', 'within_group_sampling must be dataset for AnnData objects'
-                # Use InMemoryCollection for AnnData objects
                 collection = InMemoryCollection(
                     adata_list=split['train'],
                     obs_keys=columns,
                     layers_keys=['X'],
                     obsm_keys=precomp_embs_key,
+                    var_column=train_var_column,
+                    keys_to_cache=keys_to_cache
+                )
+            elif enrich:
+                adata_list, train_var_column = load_paths_and_ensure_ensembl(split['train'], var_column=self.var_column or "_index", filter_gex=True)
+                collection = InMemoryCollection(
+                    adata_list=adata_list,
+                    obs_keys=columns,
+                    layers_keys=['X'],
+                    obsm_keys=precomp_embs_key,
+                    var_column=train_var_column,
                     keys_to_cache=keys_to_cache
                 )
             else:
-                # Use LaminDiskCollection for file paths
                 from lamin_dataloader.lamin_disk_collection import LaminDiskCollection
                 join = None if within_group_sampling else "outer"
-                # Extract obs_filter if provided for cell-level filtering
                 obs_filter = dataset_kwargs['train'].pop('obs_filter', None)
                 collection = LaminDiskCollection(
-                    split['train'], 
-                    layers_keys="X", 
-                    obs_keys=columns, 
-                    keys_to_cache=keys_to_cache, 
-                    join=join, 
-                    encode_labels=True, 
-                    parallel=True, 
+                    split['train'],
+                    layers_keys="X",
+                    obs_keys=columns,
+                    keys_to_cache=keys_to_cache,
+                    join=join,
+                    encode_labels=True,
+                    parallel=True,
                     obsm_keys=precomp_embs_key,
                     obs_filter=obs_filter,
-                    var_column=self.var_column
+                    var_column=train_var_column
                 )
-            
             self.train_dataset = TokenizedDataset(**{'collection': collection, **dataset_kwargs_shared, **dataset_kwargs['train']})
         if 'val' in split and split['val'] is not None and 'val' in dataset_kwargs:
             self.val_datasets = {}
@@ -100,87 +111,97 @@ class AnnDataModule(L.LightningDataModule):
                 keys_to_cache = [within_group_sampling] if within_group_sampling else []
                 val_collate_fn = self._get_collate_fn(val_kwargs, split_input=True)
                 
+                # Use per-dataset obs_keys if specified, otherwise use global columns
+                val_columns = val_kwargs.pop('obs_keys', columns)
+                val_var_column = val_kwargs.pop('var_column', self.var_column)
+                enrich = val_kwargs.pop('enrich_ensembl_if_symbols', False)
+
                 if isinstance(split['val'][0], AnnData):
                     assert within_group_sampling == 'dataset', 'within_group_sampling must be dataset for AnnData objects'
-                    # Use InMemoryCollection for AnnData objects
                     collection = InMemoryCollection(
                         adata_list=split['val'],
-                        obs_keys=columns,
+                        obs_keys=val_columns,
                         layers_keys=['X'],
                         obsm_keys=precomp_embs_key,
+                        var_column=val_var_column,
+                        keys_to_cache=keys_to_cache
+                    )
+                elif enrich:
+                    val_paths = split['val'] if isinstance(split['val'], list) else list(split['val'])
+                    adata_list, val_var_column = load_paths_and_ensure_ensembl(val_paths, var_column=val_var_column or "_index", filter_gex=True)
+                    collection = InMemoryCollection(
+                        adata_list=adata_list,
+                        obs_keys=val_columns,
+                        layers_keys=['X'],
+                        obsm_keys=precomp_embs_key,
+                        var_column=val_var_column,
                         keys_to_cache=keys_to_cache
                     )
                 else:
-                    # Use LaminDiskCollection for file paths
                     from lamin_dataloader.lamin_disk_collection import LaminDiskCollection
                     join = None if within_group_sampling else "outer"
-                    # Extract obs_filter if provided for cell-level filtering
                     obs_filter = val_kwargs.pop('obs_filter', None)
                     collection = LaminDiskCollection(
-                        split['val'], 
-                        layers_keys="X", 
-                        obs_keys=columns, 
-                        keys_to_cache=keys_to_cache, 
-                        join=join, 
-                        encode_labels=True, 
-                        parallel=True, 
+                        split['val'],
+                        layers_keys="X",
+                        obs_keys=val_columns,
+                        keys_to_cache=keys_to_cache,
+                        join=join,
+                        encode_labels=True,
+                        parallel=True,
                         obsm_keys=precomp_embs_key,
                         obs_filter=obs_filter,
-                        var_column=self.var_column
+                        var_column=val_var_column
                     )
                 
-                dataset = TokenizedDataset(**{'collection': collection, **dataset_kwargs_shared, **val_kwargs})
+                # Update dataset_kwargs_shared with val-specific obs_keys
+                val_dataset_kwargs_shared = {**dataset_kwargs_shared, 'obs_keys': val_columns}
+                dataset = TokenizedDataset(**{'collection': collection, **val_dataset_kwargs_shared, **val_kwargs})
                 self.val_datasets[val_name] = (dataset, val_collate_fn)
         if 'test' in split and split['test'] is not None and 'test' in dataset_kwargs:
             keys_to_cache = None
             self.test_collate_fn = self._get_collate_fn(dataset_kwargs['test'], split_input=False)
-            
+            enrich = dataset_kwargs['test'].pop('enrich_ensembl_if_symbols', False)
+            test_var_column = self.var_column
+
             if isinstance(split['test'][0], AnnData):
-                # Use InMemoryCollection for AnnData objects
                 collection = InMemoryCollection(
                     adata_list=split['test'],
                     obs_keys=columns,
                     layers_keys=['X'],
                     obsm_keys=precomp_embs_key,
+                    var_column=test_var_column,
+                    keys_to_cache=keys_to_cache
+                )
+            elif enrich:
+                test_paths = split['test'] if isinstance(split['test'], list) else list(split['test'])
+                adata_list, test_var_column = load_paths_and_ensure_ensembl(test_paths, var_column=self.var_column or "_index", filter_gex=True)
+                collection = InMemoryCollection(
+                    adata_list=adata_list,
+                    obs_keys=columns,
+                    layers_keys=['X'],
+                    obsm_keys=precomp_embs_key,
+                    var_column=test_var_column,
                     keys_to_cache=keys_to_cache
                 )
             else:
-                # Use LaminDiskCollection for file paths
                 from lamin_dataloader.lamin_disk_collection import LaminDiskCollection
-                # Extract obs_filter if provided for cell-level filtering
                 obs_filter = dataset_kwargs['test'].pop('obs_filter', None)
                 collection = LaminDiskCollection(
-                    split['test'], 
-                    layers_keys="X", 
-                    obs_keys=columns, 
-                    keys_to_cache=keys_to_cache, 
-                    join=None, 
-                    encode_labels=True, 
+                    split['test'],
+                    layers_keys="X",
+                    obs_keys=columns,
+                    keys_to_cache=keys_to_cache,
+                    join=None,
+                    encode_labels=True,
                     parallel=True,
                     obs_filter=obs_filter,
-                    var_column=self.var_column
+                    var_column=test_var_column
                 )
-            
             self.test_dataset = TokenizedDataset(**{'collection': collection, **dataset_kwargs_shared, **dataset_kwargs['test']})
 
         self._val_dataloader = None
     
-    def _expand_paths(self, paths: Union[str, List[str]]) -> List[Union[str, AnnData]]:
-        """
-        Expand glob patterns or return list of paths (similar to scimilarity's approach).
-        
-        Args:
-            paths: String glob pattern, list of paths, or list of glob patterns.
-        
-        Returns:
-            List of expanded file paths or AnnData objects.
-        
-        Examples:
-            >>> _expand_paths("/path/to/*.h5ad")
-            >>> _expand_paths(["/path/to/dataset1.h5ad", "/path/to/dataset2.h5ad"])
-            >>> _expand_paths(["/path/to/*brain*.h5ad", "/path/to/*liver*.h5ad"])
-        """
-        return expand_paths(paths)
     
     def _get_collate_fn(self, dataset_kwargs, split_input):
         keys_to_pop = [

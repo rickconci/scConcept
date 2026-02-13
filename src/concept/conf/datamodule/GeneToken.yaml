@@ -4,8 +4,10 @@ normalization: log1p
 gene_sampling_strategy: top-nonzero
 model_speed_sanity_check: False
 precomp_embs_key: null
-# Column name in var to use for gene identifiers (e.g., 'gene_id' for Ensembl IDs, 'feature_name' for gene symbols)
-var_column: gene_id
+# Column name in var to use for gene identifiers
+# Note: Use '_index' for datasets where ensembl_id has version suffixes (e.g., ENSG00000000003.15)
+# The vocabulary uses Ensembl IDs without version (e.g., ENSG00000000003)
+var_column: _index
 # Limit the number of datasets to use (null = use all available datasets)
 # Note: max_datasets is applied AFTER finding the intersection of split config and actual files
 # So if split config has 245 files but only 237 exist, max_datasets.train=10 will select first 10 from those 237
@@ -34,6 +36,7 @@ dataset:
       panel_filter_regex: ${datamodule.dataset.train.panel_filter_regex}
       panel_size_min: ${datamodule.dataset.train.panel_size_min}
       panel_size_max: ${datamodule.dataset.train.panel_size_max}
+      obs_keys: ["cell_type", "DonorID", "Site"]  # Add Site for label transfer validation (Bone Marrow uses DonorID, not donor_id)
     within_P200_B256:
       max_tokens: 200
       variable_size: False
@@ -119,7 +122,7 @@ dataset:
 dataloader:
   train:
     within_group_sampling: "dataset"
-    batch_size: 128
+    batch_size: 64  # Reduced from 128 to mitigate OOM with hyperbolic contrastive learning
     shuffle: True
     num_workers: 8
     pin_memory: False

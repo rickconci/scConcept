@@ -166,13 +166,14 @@ class scConcept:
         # Lazy import to avoid slow lightning import at module level
         from .model import ContrastiveModel
         
-        # Load model
+        # Load model — encoder_type in config selects the architecture
         model_args = {
             'config': self.cfg.model,
             'pad_token_id': gene_mapping['<pad>'],
             'cls_token_id': gene_mapping['<cls>'],
             'vocab_size': len(gene_mapping),
         }
+        
         self.model = ContrastiveModel.load_from_checkpoint(str(model_path), **model_args)
         
         # Get device
@@ -215,13 +216,15 @@ class scConcept:
             cfg.model.pe_max_len = 5000
         if 'loss_switch_step' not in cfg.model:
             cfg.model.loss_switch_step = 2000
+        if 'encoder_type' not in cfg.model:
+            cfg.model.encoder_type = 'transformer'
         return cfg
    
-    def extract_embeddings(self, adata: ad.AnnData, gene_id_column: str = None, batch_size: int = 32, max_tokens: int = None, 
-                          gene_sampling_strategy: str = None, skip_log1p: bool = False):
+    def extract_embeddings(self, adata: ad.AnnData, gene_id_column: str = None, batch_size: int = 32, max_tokens: int = None,
+                          gene_sampling_strategy: str = None, skip_log1p: bool = False, num_workers: int = None):
         """
         Extract embeddings from AnnData using the loaded model.
-        
+
         Args:
             adata: AnnData object containing single-cell data
             gene_id_column: Column name in adata.var to use as gene IDs: ENSGXXXXXXXXXXX (default: None, uses index)
@@ -229,7 +232,8 @@ class scConcept:
             max_tokens: Maximum number of tokens per cell (if None, uses config default)
             gene_sampling_strategy: Gene sampling strategy ('top-nonzero', etc.) (if None, uses config default)
             skip_log1p: If True, skip log1p transformation in normalize() (data already log-transformed)
-            
+            num_workers: DataLoader num_workers (default: None = auto: 0 if n_obs > 100k else 6)
+
         Returns:
             dict: Dictionary containing 'cls_cell_emb', 'mean_cell_emb', and optionally 'context_sizes'
         """
@@ -272,7 +276,7 @@ class scConcept:
             collate_fn=collate_fn,
             shuffle=False,
             drop_last=False,
-            num_workers=6
+            num_workers=num_workers
         )
         
         print(f"Processing {len(dataset)} cells...")

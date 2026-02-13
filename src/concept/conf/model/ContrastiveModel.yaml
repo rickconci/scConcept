@@ -1,4 +1,5 @@
 name: ContrastiveModel
+encoder_type: transformer
 flash_attention: False
 dim_model: 512
 num_head: 8
@@ -17,8 +18,24 @@ per_view_normalization: False
 random_split: False
 mask_padding: False
 pe_max_len: 5000
-input_encoding: "rank_encoding" # "value_encoding"
+input_encoding: "rank_encoding" # "rank_encoding" or "value_encoding"
+# How to represent expression values before encoding (affects normalize()):
+#   "ranked" (default): per-cell scale so sum = n_genes, then log1p (current behavior).
+#   "log1p": Stack-style — no per-cell normalization, only log1p on raw counts.
+# Use value_encoding when using log1p so the model uses these values; rank_encoding ignores values.
+input_representation: "ranked" # "ranked" | "log1p"
 loss_switch_step: 10000
+# Hyperbolic contrastive learning
+use_hyperbolic: True  # Set to True to use hyperbolic contrastive learning
+hyperbolic_c: 1  # Ball negative curvature
+hyperbolic_train_c: True  # Whether to make curvature learnable
+hyperbolic_train_x: False  # Whether to use learnable origin point
+hyperbolic_riemannian: True  # Whether to apply Riemannian gradient scaling
+# Label transfer validation (site1 → site2)
+label_transfer_enabled: True
+label_transfer_k: 10
+label_transfer_ref_site: 0   # site1 encoded as 0
+label_transfer_query_site: 1  # site2 encoded as 1
 training:
   resume_from_checkpoint: False
   validate_before_training: True

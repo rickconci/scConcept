@@ -2,7 +2,7 @@ from importlib.metadata import version
 
 from .api import scConcept
 
-__all__ = ["ContrastiveModel", "ContrastiveMLPModel", "scConcept"]
+__all__ = ["ContrastiveModel", "scConcept"]
 
 __version__ = version("scConcept")
 
@@ -12,7 +12,10 @@ def __getattr__(name: str):
     if name == "ContrastiveModel":
         from .model import ContrastiveModel
         return ContrastiveModel
-    if name == "ContrastiveMLPModel":
-        from .model import ContrastiveMLPModel
-        return ContrastiveMLPModel
+    # Backward-compat aliases — old code that imported ContrastiveMLPModel or
+    # ContrastiveHybridModel will still work; they all resolve to the single
+    # ContrastiveModel (encoder_type in config selects the architecture).
+    if name in ("ContrastiveMLPModel", "ContrastiveHybridModel"):
+        from .model import ContrastiveModel
+        return ContrastiveModel
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
